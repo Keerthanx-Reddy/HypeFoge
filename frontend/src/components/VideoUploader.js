@@ -88,10 +88,22 @@ export default function VideoUploader({ projectId, onUploaded }) {
 
       const token = localStorage.getItem("hf_token");
 
+      if (!token) {
+        toast.error("You are signed out — please sign in again");
+        return;
+      }
+      if (!projectId) {
+        toast.error("No project selected for this upload");
+        return;
+      }
+
       const xhr = new XMLHttpRequest();
       xhrRef.current = xhr;
       xhr.open("POST", `${API_BASE}/videos`, true);
-      if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      // Without a timeout a stalled server left the progress bar spinning
+      // forever ("upload hangs"). 200MB on a slow link needs headroom.
+      xhr.timeout = 15 * 60 * 1000;
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable) {
@@ -109,6 +121,14 @@ export default function VideoUploader({ projectId, onUploaded }) {
 
       xhr.onabort = () => {
         toast.message("Upload cancelled");
+        setUploading(false);
+        xhrRef.current = null;
+      };
+
+      xhr.ontimeout = () => {
+        toast.error(
+          "Upload timed out — the server took too long to process the clip. Try a shorter/smaller file."
+        );
         setUploading(false);
         xhrRef.current = null;
       };

@@ -22,7 +22,13 @@ export function AuthProvider({ children }) {
       setStatus("authed");
       return data;
     } catch (e) {
-      localStorage.removeItem(TOKEN_KEY);
+      // Only drop the stored token when the server says it is invalid.
+      // A network blip or a backend 500 previously wiped the token too,
+      // bouncing users back to the login page on every refresh.
+      const status = e?.response?.status;
+      if (status === 401 || status === 403) {
+        localStorage.removeItem(TOKEN_KEY);
+      }
       setUser(null);
       setStatus("anon");
       return null;

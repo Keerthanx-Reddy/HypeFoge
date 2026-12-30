@@ -12,7 +12,9 @@ export default function Login() {
   const from = loc.state?.from || "/dashboard";
 
   const [email, setEmail] = useState("demo@hyperforge.ai");
-  const [password, setPassword] = useState("");
+  // Pre-filled to match the demo credentials shown under the form (the
+  // backend seeds this account on startup — see SEED_DEMO_USER).
+  const [password, setPassword] = useState("Hyperforge@2026");
   const [submitting, setSubmitting] = useState(false);
 
   const submit = async (e) => {

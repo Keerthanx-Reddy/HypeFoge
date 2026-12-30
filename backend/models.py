@@ -1,15 +1,25 @@
 from typing import List, Optional, Dict, Any
 from datetime import datetime
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, field_validator
+
+def _normalize_email_value(v):
+    # Canonical casing for storage/lookup. Without this, signing up as
+    # "Demo@Studio.com" and logging in as "demo@studio.com" (the demo
+    # email is pre-filled lowercase on the login page!) failed login.
+    return v.strip().lower() if isinstance(v, str) else v
 
 class SignupIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=6, max_length=200)
     full_name: str = Field(min_length=1, max_length=120)
 
+    _normalize_email = field_validator("email", mode="before")(_normalize_email_value)
+
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+
+    _normalize_email = field_validator("email", mode="before")(_normalize_email_value)
 
 class ProfileOut(BaseModel):
     id: str

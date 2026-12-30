@@ -9,6 +9,12 @@ services:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 })"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
 
   backend:
     build:
@@ -22,10 +28,11 @@ services:
       - PORT=8000
       - MONGO_URL=mongodb://mongodb:27017
       - DB_NAME=hyperforge
-      - JWT_SECRET=hyperforge_super_secret_jwt_key_2026
+      - JWT_SECRET=${JWT_SECRET:-hyperforge_super_secret_jwt_key_2026}
       - OPENAI_API_KEY=${OPENAI_API_KEY}
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_healthy
     volumes:
       - ./backend/storage:/app/storage
 
@@ -39,6 +46,10 @@ services:
       - "3000:3000"
     environment:
       - REACT_APP_BACKEND_URL=http://localhost:8000
+      # Server-side target for the CRA dev proxy (src/setupProxy.js).
+      # Inside this container "localhost" is the frontend itself, so the
+      # proxy must address the backend service by name.
+      - BACKEND_PROXY_URL=http://backend:8000
     volumes:
       - ./frontend/src:/app/src
       - ./frontend/public:/app/public
