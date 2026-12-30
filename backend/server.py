@@ -1,15 +1,30 @@
 import os
+
+# Load backend/.env BEFORE importing modules that read settings at import
+# time (database.MONGO_URL, auth.JWT_SECRET, ...). python-dotenv was in
+# requirements.txt but never called, so a copied .env was silently ignored
+# in manual (`python server.py`) runs — one source of "server errors".
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except Exception:  # pragma: no cover
+    pass
+
+import re
 import uuid
 import time
 import json
 import asyncio
 import shutil
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header, UploadFile, File, Form, Query, Response, status
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Header, UploadFile, File, Form, Query, Response, status, Request
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from sse_starlette.sse import EventSourceResponse
 
 from models import (
@@ -17,10 +32,10 @@ from models import (
     ProjectIn, ProjectOut, VideoOut, ForgeSettings,
     VoiceIntentIn, PerformanceIn
 )
-from database import get_db, init_db
+from database import get_db, init_db, is_fallback_mode, mongo_connected
 from auth import (
     hash_password, verify_password, create_access_token,
-    create_file_token, verify_file_token,
+    create_file_token, verify_file_token, normalize_email,
     get_current_user, get_current_user_optional
 )
 from video_processing import (
@@ -31,21 +46,80 @@ from ai_services import (
     generate_marketing_strategy, parse_voice_intent
 )
 
-app = FastAPI(title="HYPERFORGE API", version="0.1.0")
+async def seed_demo_user():
+    """Create the demo account shown on the login page, if missing.
+
+    The login screen advertises demo@hyperforge.ai / Hyperforge@2026,
+    but nothing ever created that user, so demo login always failed
+    with 401 on a fresh database. Disable with SEED_DEMO_USER=false.
+    """
+    if os.getenv("SEED_DEMO_USER", "true").strip().lower() in ("false", "0", "no"):
+        return
+    email = normalize_email(os.getenv("DEMO_USER_EMAIL", "demo@hyperforge.ai"))
+    password = os.getenv("DEMO_USER_PASSWORD", "Hyperforge@2026")
+    try:
+        db = get_db()
+        existing = await db.users.find_one({"email": email})
+        if existing:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        await db.users.insert_one({
+            "id": uuid.uuid4().hex,
+            "email": email,
+            "password_hash": hash_password(password),
+            "full_name": os.getenv("DEMO_USER_NAME", "Demo Creator"),
+            "created_at": now_iso,
+        })
+        print(f"Seeded demo user {email} (set SEED_DEMO_USER=false to disable).")
+    except Exception as e:  # never block startup on seeding
+        print(f"Warning: demo-user seeding failed: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_db()
+    await seed_demo_user()
+    yield
+
+
+app = FastAPI(title="HYPERFORGE API", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    # Browsers reject "Access-Control-Allow-Origin: *" together with
+    # credentials. Auth here is a Bearer header (no cookies), so
+    # credentials are not needed and "*" must not be combined with them.
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(PyMongoError)
+async def mongo_error_handler(request: Request, exc: PyMongoError):
+    """Report database outages as a clean 503 instead of a raw 500
+    stack trace (what users saw on login/upload when Mongo was down)."""
+    print(f"Database error on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database unavailable right now. Please try again in a moment."},
+    )
 
 api_router = APIRouter(prefix="/api")
 
 STORAGE_BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "storage")
 for sub in ["raw", "forged", "audio", "thumbnails"]:
     os.makedirs(os.path.join(STORAGE_BASE, sub), exist_ok=True)
+
+# Upload limits. The frontend promises 200MB / MP4·MOV·WebM / ≤90s but the
+# backend previously enforced none of it (any file was saved as ".mp4"),
+# which is why MOV/WebM uploads then failed to play and junk "videos"
+# broke downstream analysis. Keep these in sync with VideoUploader.js.
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(200 * 1024 * 1024)))
+MAX_VIDEO_DURATION_SECONDS = float(os.getenv("MAX_VIDEO_DURATION_SECONDS", "90"))
+ALLOWED_VIDEO_EXTENSIONS = {".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm"}
+_UPLOAD_CHUNK = 1024 * 1024
 
 START_TIME = time.time()
 
@@ -64,10 +138,6 @@ MUSIC_CATALOG = [
     {"id": "hype_ignition", "filename": "hype_ignition.mp3", "category": "hype", "bpm": 144, "mood": "ignition trap kit", "duration": 30.041, "credit_text": "HyperForge internal · procedurally generated. Replace before publishing."}
 ]
 
-@app.on_event("startup")
-async def startup_event():
-    await init_db()
-
 # --- ROOT ---
 @api_router.get("/")
 async def root():
@@ -77,21 +147,25 @@ async def root():
 @api_router.post("/auth/signup", response_model=AuthOut)
 async def signup(payload: SignupIn):
     db = get_db()
-    existing = await db.users.find_one({"email": payload.email})
+    email = normalize_email(payload.email)
+    existing = await db.users.find_one({"email": email})
     if existing:
         raise HTTPException(status_code=400, detail="User with this email already exists")
-    
+
     user_id = uuid.uuid4().hex
     now_iso = datetime.now(timezone.utc).isoformat()
     user_doc = {
         "id": user_id,
-        "email": payload.email,
+        "email": email,
         "password_hash": hash_password(payload.password),
         "full_name": payload.full_name,
         "created_at": now_iso
     }
-    await db.users.insert_one(user_doc)
-    
+    try:
+        await db.users.insert_one(user_doc)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=400, detail="User with this email already exists")
+
     token = create_access_token(user_id, payload.email)
     return AuthOut(
         token=token,
@@ -106,15 +180,24 @@ async def signup(payload: SignupIn):
 @api_router.post("/auth/login", response_model=AuthOut)
 async def login(payload: LoginIn):
     db = get_db()
-    user = await db.users.find_one({"email": payload.email})
+    email = normalize_email(payload.email)
+    user = await db.users.find_one({"email": email})
+    if not user:
+        # Legacy accounts may have been stored before email normalization
+        # existed (mixed-case email in DB). Retry case-insensitively so
+        # those users aren't locked out by the fix above.
+        user = await db.users.find_one(
+            {"email": {"$regex": f"^{re.escape(email)}$", "$options": "i"}}
+        )
     if not user or not verify_password(payload.password, user.get("password_hash", "")):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    
-    token = create_access_token(user["id"], user["email"])
+
+    user_id = user.get("id") or str(user.get("_id", ""))
+    token = create_access_token(user_id, user["email"])
     return AuthOut(
         token=token,
         profile=ProfileOut(
-            id=user["id"],
+            id=user_id,
             email=user["email"],
             full_name=user.get("full_name", ""),
             created_at=user.get("created_at", "")
@@ -231,42 +314,123 @@ async def upload_video(
     user: dict = Depends(get_current_user)
 ):
     db = get_db()
+
+    # The project must exist and belong to the caller — otherwise uploads
+    # were silently attached to garbage/foreign project ids.
+    project = await db.projects.find_one({"id": project_id, "user_id": user["sub"]})
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    # Extension whitelist (matches the frontend's accept list). The file is
+    # stored under its real extension instead of always ".mp4", which made
+    # MOV/WebM uploads unplayable when later served as video/mp4.
+    original_name = os.path.basename(file.filename or "")
+    ext = os.path.splitext(original_name)[1].lower()
+    if ext not in ALLOWED_VIDEO_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Only MP4, MOV, or WebM files are allowed",
+        )
+
     vid_id = uuid.uuid4().hex
-    filename = f"{vid_id}.mp4"
+    filename = f"{vid_id}{ext}"
     dest_path = os.path.join(STORAGE_BASE, "raw", filename)
     thumb_name = f"{vid_id}.jpg"
     thumb_path = os.path.join(STORAGE_BASE, "thumbnails", thumb_name)
-    
-    with open(dest_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        
-    file_size = os.path.getsize(dest_path)
-    meta = probe_video(dest_path)
-    generate_thumbnail(dest_path, thumb_path)
-    
-    now_iso = datetime.now(timezone.utc).isoformat()
-    raw_token = create_file_token("raw", filename)
-    thumb_token = create_file_token("thumbnails", thumb_name)
-    
-    video_doc = {
-        "id": vid_id,
-        "project_id": project_id,
-        "user_id": user["sub"],
-        "title": file.filename or "uploaded_video.mp4",
-        "original_path": dest_path,
-        "original_url": f"/api/files/raw/{filename}?token={raw_token}",
-        "thumbnail_url": f"/api/files/thumbnails/{thumb_name}?token={thumb_token}",
-        "duration_seconds": meta["duration"],
-        "aspect_ratio": meta["resolution"],
-        "file_size_bytes": file_size,
-        "status": "uploaded",
-        "created_at": now_iso,
-        "forged_url": None,
-        "forged_thumbnail_url": None,
-        "forged_duration_seconds": None
-    }
-    await db.videos.insert_one(video_doc)
-    return VideoOut(**video_doc)
+
+    def _remove_quietly(path):
+        try:
+            if path and os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+    try:
+        # Stream to disk with a hard size cap instead of copyfileobj()
+        # (synchronous, unbounded): oversized uploads are aborted and the
+        # partial file removed instead of filling the disk.
+        file_size = 0
+        with open(dest_path, "wb") as buffer:
+            while True:
+                chunk = await file.read(_UPLOAD_CHUNK)
+                if not chunk:
+                    break
+                file_size += len(chunk)
+                if file_size > MAX_UPLOAD_BYTES:
+                    buffer.close()
+                    _remove_quietly(dest_path)
+                    limit_mb = MAX_UPLOAD_BYTES / (1024 * 1024)
+                    limit_text = f"{limit_mb:g}MB" if limit_mb >= 1 else f"{MAX_UPLOAD_BYTES} bytes"
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {limit_text} limit",
+                    )
+                buffer.write(chunk)
+
+        if file_size == 0:
+            _remove_quietly(dest_path)
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+        # ffprobe/thumbnail are synchronous subprocess calls; run them off
+        # the event loop so one upload no longer stalls every other
+        # request (login included) while it is processed.
+        meta = await asyncio.to_thread(probe_video, dest_path)
+        if not meta.get("valid"):
+            _remove_quietly(dest_path)
+            raise HTTPException(
+                status_code=400,
+                detail="Could not read this file as a video. "
+                       "Make sure it is a valid MP4, MOV, or WebM file.",
+            )
+
+        if MAX_VIDEO_DURATION_SECONDS > 0 and (meta.get("duration") or 0) > MAX_VIDEO_DURATION_SECONDS:
+            _remove_quietly(dest_path)
+            raise HTTPException(
+                status_code=400,
+                detail=f"That clip is {meta['duration']:.1f}s. "
+                       f"Phase 1 caps at {MAX_VIDEO_DURATION_SECONDS:g} seconds.",
+            )
+
+        await asyncio.to_thread(generate_thumbnail, dest_path, thumb_path)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        raw_token = create_file_token("raw", filename)
+        thumb_url = None
+        if os.path.exists(thumb_path):
+            thumb_token = create_file_token("thumbnails", thumb_name)
+            thumb_url = f"/api/files/thumbnails/{thumb_name}?token={thumb_token}"
+
+        video_doc = {
+            "id": vid_id,
+            "project_id": project_id,
+            "user_id": user["sub"],
+            "title": original_name[:255] or f"uploaded_video{ext}",
+            "original_path": dest_path,
+            "original_url": f"/api/files/raw/{filename}?token={raw_token}",
+            "thumbnail_url": thumb_url,
+            "duration_seconds": meta["duration"],
+            "aspect_ratio": meta["resolution"],
+            "file_size_bytes": file_size,
+            "status": "uploaded",
+            "created_at": now_iso,
+            "forged_url": None,
+            "forged_thumbnail_url": None,
+            "forged_duration_seconds": None
+        }
+        try:
+            await db.videos.insert_one(video_doc)
+        except HTTPException:
+            raise
+        except Exception:
+            _remove_quietly(dest_path)
+            _remove_quietly(thumb_path)
+            raise HTTPException(
+                status_code=503,
+                detail="Could not save the upload. Please try again in a moment.",
+            )
+        return VideoOut(**video_doc)
+    finally:
+        await file.close()
 
 @api_router.get("/videos/{video_id}", response_model=VideoOut)
 async def get_video(video_id: str, user: dict = Depends(get_current_user)):
@@ -283,14 +447,29 @@ async def get_video(video_id: str, user: dict = Depends(get_current_user)):
 async def get_file(kind: str, filename: str, token: str = Query(...)):
     if kind not in ["raw", "forged", "audio", "thumbnails"]:
         raise HTTPException(status_code=400, detail="Unknown bucket")
+    # Strip any directory components so `../` in the URL cannot escape
+    # the storage bucket.
+    filename = os.path.basename(filename)
     if not verify_file_token(kind, filename, token):
         raise HTTPException(status_code=401, detail="Invalid file token")
-    
+
     file_path = os.path.join(STORAGE_BASE, kind, filename)
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File not found")
-        
-    media_type = "video/mp4" if filename.endswith(".mp4") else "image/jpeg" if filename.endswith((".jpg", ".jpeg")) else "audio/mpeg"
+
+    # Serve the type matching the actual extension. Previously everything
+    # that wasn't .mp4/.jpg was served as audio/mpeg, so uploaded .mov /
+    # .webm videos would not play in the browser.
+    ext = os.path.splitext(filename)[1].lower()
+    media_type = {
+        ".mp4": "video/mp4",
+        ".mov": "video/quicktime",
+        ".webm": "video/webm",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".mp3": "audio/mpeg",
+    }.get(ext, "application/octet-stream")
     return FileResponse(file_path, media_type=media_type)
 
 # --- SEED SAMPLE VIDEO (DEV HELPER) ---
@@ -670,22 +849,28 @@ async def get_video_edit(video_id: str, user: dict = Depends(get_current_user)):
 @api_router.get("/health/integrations")
 async def health_integrations():
     db = get_db()
-    mongo_ok = True
+    mongo_ok = mongo_connected()
+    counts = {"analyses": 0, "forges": 0, "projects": 0, "videos": 0}
     try:
-        await db.command("ping")
-    except Exception:
-        mongo_ok = False
-        
-    return {
-        "status": "healthy",
-        "checked_at": datetime.now(timezone.utc).isoformat(),
-        "uptime_seconds": int(time.time() - START_TIME),
-        "counts": {
+        if mongo_ok:
+            await db.command("ping")
+        counts = {
             "analyses": await db.analyses.count_documents({}),
             "forges": await db.edits.count_documents({}),
             "projects": await db.projects.count_documents({}),
             "videos": await db.videos.count_documents({})
-        },
+        }
+    except Exception:
+        # The counts used to run outside any guard, so a dead Mongo
+        # turned the health check itself into a 500.
+        mongo_ok = False
+
+    return {
+        "status": "healthy" if mongo_ok else "degraded",
+        "database_mode": "mongodb" if mongo_ok else "in-memory-fallback",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "uptime_seconds": int(time.time() - START_TIME),
+        "counts": counts,
         "services": {
             "mongo": {"connected": mongo_ok, "latency_ms": 0.5},
             "storage": {"connected": True, "buckets": ["raw", "forged", "audio", "thumbnails"]},

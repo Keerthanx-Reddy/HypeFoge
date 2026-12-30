@@ -4,16 +4,36 @@ import subprocess
 import shutil
 from typing import Dict, Any, List
 
-def run_cmd(cmd: List[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+def run_cmd(cmd: List[str], timeout: float = 120) -> subprocess.CompletedProcess:
+    """Run a subprocess without ever raising for a missing/hung binary.
+
+    Previously a missing ffprobe/ffmpeg (e.g. `python server.py` outside
+    Docker, where nothing installs them) raised FileNotFoundError inside
+    the async upload handler and surfaced as a bare 500, and a stalled
+    ffmpeg could hang an upload forever.
+    """
+    try:
+        return subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"Timed out after {timeout}s: {cmd[0]}")
+    except OSError as e:
+        return subprocess.CompletedProcess(cmd, 127, "", f"{cmd[0]} unavailable: {e}")
+
+def _probe_defaults(valid: bool) -> Dict[str, Any]:
+    # "valid" lets callers (the upload endpoint) reject unreadable files
+    # instead of silently storing fake metadata for garbage uploads.
+    return {
+        "duration": 10.0, "fps": 30.0, "bitrate": 100000,
+        "width": 1280, "height": 720, "resolution": "1280x720",
+        "codec": "h264", "has_audio": True, "audio_codec": "aac",
+        "valid": valid
+    }
 
 def probe_video(file_path: str) -> Dict[str, Any]:
     if not os.path.exists(file_path):
-        return {
-            "duration": 10.0, "fps": 30.0, "bitrate": 100000,
-            "width": 1280, "height": 720, "resolution": "1280x720",
-            "codec": "h264", "has_audio": True, "audio_codec": "aac"
-        }
+        return _probe_defaults(False)
     
     cmd = [
         "ffprobe", "-v", "quiet", "-print_format", "json",
@@ -21,14 +41,14 @@ def probe_video(file_path: str) -> Dict[str, Any]:
     ]
     res = run_cmd(cmd)
     if res.returncode != 0:
-        return {
-            "duration": 10.0, "fps": 30.0, "bitrate": 100000,
-            "width": 1280, "height": 720, "resolution": "1280x720",
-            "codec": "h264", "has_audio": True, "audio_codec": "aac"
-        }
+        return _probe_defaults(False)
     try:
         data = json.loads(res.stdout)
         v_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
+        if not v_stream:
+            # ffprobe ran but found no video stream (e.g. a text file
+            # renamed to .mp4) — the upload endpoint rejects these.
+            return _probe_defaults(False)
         a_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
         fmt = data.get("format", {})
         
@@ -53,14 +73,11 @@ def probe_video(file_path: str) -> Dict[str, Any]:
             "resolution": f"{width}x{height}",
             "codec": v_stream.get("codec_name", "h264"),
             "has_audio": a_stream is not None,
-            "audio_codec": a_stream.get("codec_name", "aac") if a_stream else None
+            "audio_codec": a_stream.get("codec_name", "aac") if a_stream else None,
+            "valid": True
         }
     except Exception:
-        return {
-            "duration": 10.0, "fps": 30.0, "bitrate": 100000,
-            "width": 1280, "height": 720, "resolution": "1280x720",
-            "codec": "h264", "has_audio": True, "audio_codec": "aac"
-        }
+        return _probe_defaults(False)
 
 def generate_thumbnail(video_path: str, thumb_out_path: str, timestamp_sec: float = 1.0) -> bool:
     os.makedirs(os.path.dirname(thumb_out_path), exist_ok=True)
